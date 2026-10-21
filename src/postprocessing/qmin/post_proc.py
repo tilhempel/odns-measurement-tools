@@ -37,6 +37,7 @@ from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+import shutil
 
 import maxminddb
 import polars as pl
@@ -158,7 +159,11 @@ def analyze_pattern(pattern: str, base_labels: int) -> tuple[bool, str, int, int
             qmin_pattern = f"{1 + base_labels}{split1[1]}"
             continue
         # everything else (+1 because of the id label)
-        stage = int(split2[0])
+        try:
+            stage = int(split2[0])
+        except:
+            return False, "fail", 0, 0
+
         qmin_pattern = f"{stage + 1 + base_labels}{split1[1]}-{qmin_pattern}"
     return True, qmin_pattern, max_, min_
 
@@ -275,6 +280,8 @@ def annotate_rows(dir_path: Path, md: Metadata, pattern_matching: bool) -> pl.La
                              ("pat_key", "qmin_ok", "qmin_pattern", "max_min", "pattern_match")}
     for p in uniques:
         qmin, pat, mx, mn = analyze_pattern(p, md.base_label_count)
+        if pat == "fail":
+            continue
         if pattern_matching:
             match = KNOWN_RESOLVER_PATTERN.get(pat, ["none"])
         else:
@@ -409,7 +416,7 @@ def find_input_dirs(base: Path, require_metadata: bool) -> list[Path]:
         dirnames.sort()
         if "result.parquet" not in files:
             continue
-        if require_metadata and "metadata.json" not in files:
+        if require_metadata and not (Path(Path(root).parent) / "metadata.json").is_file():
             continue
         out.append(Path(root))
     return out
@@ -423,14 +430,15 @@ def process_dirs(dirs: list[Path], out_dir: Path, geo: GeoEnricher,
         return
 
     frames, first_md = [], None
+    md_copies: list[tuple[Path, Path]] = []
     for d in dirs:
-        md_file = Path(metadata_path) if metadata_path else d / "metadata.json"
+        md_file = Path(metadata_path) if metadata_path else (Path(Path(d).parent) / "metadata.json")
         if not md_file.exists():
             log.warning('metadata.json does not exist: "%s" (skipping %s)', md_file, d)
             continue
         log.info("Now processing: %s", d)
         md = Metadata.from_file(md_file)
-        first_md = first_md or md
+        md_copies.append((d, md_file))
         frames.append(annotate_rows(d, md, pattern_matching))
     if not frames:
         return
@@ -438,8 +446,9 @@ def process_dirs(dirs: list[Path], out_dir: Path, geo: GeoEnricher,
     rows = pl.concat(frames)  # lazy, nothing is read yet
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if write_scan_metadata and first_md is not None:
-        (out_dir / "scan_metadata.json").write_text(json.dumps(asdict(first_md)))
+    for d, md_file in md_copies:
+        name = "scan_metadata.json" if len(md_copies) == 1 else f"scan_metadata_{d.name}.json"
+        shutil.copyfile(md_file, out_dir / name)
 
     # two streaming passes over the (column-pruned) input
     resolver_pipeline(rows, geo).sink_parquet(
@@ -462,8 +471,8 @@ def start_post_processing(input_path: str, recursive: bool = False, outpath: str
     try:
         if recursive and not combine:
             # every valid directory is processed on its own
-            for d in find_input_dirs(inp, require_metadata=not metadata_path):
-                process_dirs([d], run_dir / d.name, geo, pattern_matching, metadata_path)
+            for idx, d in enumerate(find_input_dirs(inp, require_metadata=not metadata_path)):
+                process_dirs([d], run_dir / (str(idx) + "_" + d.name), geo, pattern_matching, metadata_path) 
         elif combine:
             # all valid directories end up in one result
             dirs = find_input_dirs(inp, require_metadata=not metadata_path)

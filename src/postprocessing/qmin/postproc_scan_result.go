@@ -114,7 +114,7 @@ var knownResolverPattern = map[string][]string{
 
 // transform the scan pattern to the pattern format from the papers and extract min/max (according to the qmin rfc) rule estimations
 // a scan pattern might look like this: 23.22.21.20.19.18.17.16.15.14.13.12.11.10.9.8.7.6.5.4_TXT|3_NS|2_NS|1_NS|*ip*-24-645_NS
-func analyzePattern(pattern string, metadata *Metadata) (qmin bool, qmin_pattern string, max int, min int) {
+func analyzePattern(pattern string, metadata *Metadata) (qmin bool, qmin_pattern string, max int, min int, err error) {
 	// how many labels has the used base domain
 	baseDomainLabelCount := 0
 	if strings.HasSuffix(metadata.BaseURL, ".") {
@@ -127,7 +127,7 @@ func analyzePattern(pattern string, metadata *Metadata) (qmin bool, qmin_pattern
 	if !strings.Contains(pattern, "|") {
 		// weird patterns with only a single label
 		if !strings.Contains(pattern, ".") {
-			return false, pattern, 0, 0
+			return false, pattern, 0, 0, nil
 		}
 		// split into the observed labels and the used Record type
 		// record type will (most likely) be TXT
@@ -136,7 +136,7 @@ func analyzePattern(pattern string, metadata *Metadata) (qmin bool, qmin_pattern
 			log.Fatalln("Malformed pattern:", pattern)
 		}
 		// with label depth of 24 and 2 label base domain return wil be "26TXT"
-		return false, strconv.Itoa(strings.Count(pattern, ".")+1+baseDomainLabelCount) + pat_split[1], 1, 1
+		return false, strconv.Itoa(strings.Count(pattern, ".")+1+baseDomainLabelCount) + pat_split[1], 1, 1, nil
 	}
 	qmin = true
 	qmin_pattern = ""
@@ -166,7 +166,7 @@ func analyzePattern(pattern string, metadata *Metadata) (qmin bool, qmin_pattern
 		stage, err := strconv.Atoi(split2[0])
 		if err != nil {
 			fmt.Println(part)
-			log.Fatalln("error converting string to int: ", err.Error())
+			return false, "", 0, 0, fmt.Errorf("error converting string to int: ", err.Error())
 		}
 		// needs to add 1 because of the id label
 		qmin_pattern = strconv.Itoa(stage+1+baseDomainLabelCount) + split1[1] + "-" + qmin_pattern
@@ -248,7 +248,12 @@ func evalRow(row qmin_scanner.ParquetQueryResult, ASNDB *maxminddb.Reader, Count
 		return r1, nil
 	}
 	// if nothing above is the case we evaluate are evaluating for normal QMIN bahviour
-	qmin, pat, max, min := analyzePattern(row.Response, metadata)
+	qmin, pat, max, min, err := analyzePattern(row.Response, metadata)
+	if err != nil {
+		fmt.Println(err)
+		fmt.Println(row)
+		panic("")
+	}
 
 	// get information about the IP that is requesting data at the DNS server
 	ip, err = netip.ParseAddr(row.RequestingIP)
@@ -467,7 +472,8 @@ func getValidInputDirectories(basePath string, skipMetadataCondition bool) ([]di
 			return nil
 		}
 		if !skipMetadataCondition {
-			if _, err := os.Stat(path + "/metadata.json"); errors.Is(err, os.ErrNotExist) {
+			p := filepath.Dir(path)
+			if _, err := os.Stat(p + "/metadata.json"); errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 		}
@@ -488,7 +494,8 @@ func startFileProcessing(inputPath string, outputPath string, dbASN *maxminddb.R
 
 	skipMetadataCondition := true
 	if metadata_path == "" {
-		// metadata_path = inputPath + "/metadata.json"
+		p := filepath.Dir(inputPath)
+		metadata_path = p + "/metadata.json"
 		skipMetadataCondition = false
 	}
 

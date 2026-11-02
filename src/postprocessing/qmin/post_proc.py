@@ -32,38 +32,43 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-import shutil
 
 import maxminddb
 import polars as pl
 
 log = logging.getLogger("qmin")
 
+# Safeguard against the Polars CSE bug described in annotate_rows()
+if hasattr(pl, "QueryOptFlags"):
+    NO_CSE = {"optimizations": pl.QueryOptFlags(comm_subexpr_elim=False)}
+else:  # older polars
+    NO_CSE = {"comm_subexpr_elim": False}
+
 # TriBool encoding (identical to the Go int8 values)
 NIL, FALSE, TRUE, UNCERTAIN = -1, 0, 1, 2
 
 # --------------------------------------------------------------------------- #
 # !! ADJUST TO YOUR SCHEMA !!
-# Maps internal names -> column names in result.parquet
-# (the parquet tags of qmin_scanner.ParquetQueryResult, which weren't included
-# in the Go file I was given).
+# Maps internal names -> column names in result.parquet (matches the schema
+# screenshot: ind_requesting_ip exists in the data but was unused in the Go code).
 # --------------------------------------------------------------------------- #
 INPUT_COLUMNS = {
-    "queried_ip": "resolver_ip",            # row.ResolverIP
-    "resolver_type": "resolver_type",       # row.ResolverType
-    "requesting_ip": "requesting_ip",       # row.RequestingIP
-    "response": "response",                 # row.Response
-    "qmin_mode_check": "qmin_mode_check",             # row.ModeCheck
-    "nx_check": "nx_check",                 # row.NXCheck
-    "nxOptimization": "nxOptimization",   # row.NxOptimization
-    "induced_qmin_check": "induced_qmin_check",  # row.InducedQMINCheck
-    "induced_res": "induced_res",           # row.InducedRes
-    "filename": "filename",               # row.FileName
+    "queried_ip": "resolver_ip",
+    "resolver_type": "resolver_type",
+    "requesting_ip": "requesting_ip",
+    "response": "response",
+    "mode_check": "qmin_mode_check",
+    "nx_check": "nx_check",
+    "nx_optimization": "nxOptimization",
+    "induced_qmin_check": "induced_qmin_check",
+    "induced_res": "induced_res",
+    "file_name": "filename",
 }
 
 # The scan pattern contains one per-resolver "ID label" such as `*ip*-24-645`
@@ -159,11 +164,7 @@ def analyze_pattern(pattern: str, base_labels: int) -> tuple[bool, str, int, int
             qmin_pattern = f"{1 + base_labels}{split1[1]}"
             continue
         # everything else (+1 because of the id label)
-        try:
-            stage = int(split2[0])
-        except:
-            return False, "fail", 0, 0
-
+        stage = int(split2[0])
         qmin_pattern = f"{stage + 1 + base_labels}{split1[1]}-{qmin_pattern}"
     return True, qmin_pattern, max_, min_
 
@@ -233,33 +234,64 @@ def annotate_rows(dir_path: Path, md: Metadata, pattern_matching: bool) -> pl.La
     Branch order is identical to the Go if/else chain.
     """
     c = INPUT_COLUMNS
-    lf = pl.scan_parquet(dir_path / "result.parquet").select(
+    path = dir_path / "result.parquet"
+    scan = pl.scan_parquet(path)
+    schema = scan.collect_schema()
+    missing = [col for col in c.values() if col not in schema]
+    if missing:
+        raise KeyError(f"{path}: missing columns {missing}; actual schema: {dict(schema)}")
+
+    def flag(key: str) -> pl.Expr:
+        """Boolean flag column, tolerant to bool / int / string encodings."""
+        col, dt = c[key], schema[c[key]]
+        e = pl.col(col)
+        if dt == pl.Boolean:
+            out = e
+        else:
+            log.warning("%s: column '%s' is %s, not Boolean -> converting", path, col, dt)
+            if dt == pl.String:
+                out = e.str.to_lowercase().is_in(["true", "t", "1", "yes"])
+            else:
+                out = e != 0
+        return out.fill_null(False).alias(key)
+
+    lf = scan.select(
         pl.col(c["queried_ip"]).alias("queried_ip"),
         pl.col(c["resolver_type"]).fill_null("").alias("resolver_type"),
         pl.col(c["requesting_ip"]).fill_null("").alias("requesting_ip"),
         pl.col(c["response"]).fill_null("").alias("response"),
-        pl.col(c["qmin_mode_check"]).fill_null(False).alias("qmin_mode_check"),
-        pl.col(c["nx_check"]).fill_null(False).alias("nx_check"),
-        pl.col(c["nxOptimization"]).cast(pl.Int8).fill_null(NIL).alias("nxOptimization"),
-        pl.col(c["induced_qmin_check"]).fill_null(False).alias("induced_qmin_check"),
+        flag("mode_check"),
+        flag("nx_check"),
+        pl.col(c["nx_optimization"]).cast(pl.Int8, strict=False).fill_null(NIL).alias("nx_optimization"),
+        flag("induced_qmin_check"),
         pl.col(c["induced_res"]).fill_null("").alias("induced_res"),
-        pl.col(c["filename"]).fill_null("").alias("filename"),
+        pl.col(c["file_name"]).fill_null("").alias("file_name"),
     )
 
     resp = pl.col("response")
-    is_none = pl.col("requesting_ip") == "NONE"
-    mode, nx, ind = pl.col("qmin_mode_check"), pl.col("nx_check"), pl.col("induced_qmin_check")
-
-    kind = (
-        pl.when(is_none & mode & (resp == "nxdomain")).then(pl.lit("strict"))
-        .when(is_none & nx).then(pl.lit("nx"))
-        .when(is_none).then(pl.lit("error"))
-        .when(mode).then(pl.lit("mode"))
-        .when(nx).then(pl.lit("nx"))
-        .when(ind).then(pl.lit("induced"))
-        .otherwise(pl.lit("qmin"))
+    # Some Polars builds mis-type boolean `&` chains inside nested when/then
+    # (-> "bitand not supported for dtype str"). To stay clear of that, every
+    # condition is materialised as its own boolean column (using all_horizontal
+    # instead of `&`) and `kind` is built from bare columns via coalesce().
+    lf = lf.with_columns(
+        (pl.col("requesting_ip") == "NONE").alias("_is_none"),
+        (resp == "nxdomain").alias("_is_nxdomain"),
     )
-    lf = lf.with_columns(kind.alias("kind"))
+    lf = lf.with_columns(
+        pl.all_horizontal("_is_none", "mode_check", "_is_nxdomain").alias("_k_strict"),
+        pl.all_horizontal("_is_none", "nx_check").alias("_k_nx_none"),
+    )
+    kind = pl.coalesce(
+        pl.when(pl.col("_k_strict")).then(pl.lit("strict")),
+        pl.when(pl.col("_k_nx_none")).then(pl.lit("nx")),
+        pl.when(pl.col("_is_none")).then(pl.lit("error")),
+        pl.when(pl.col("mode_check")).then(pl.lit("mode")),
+        pl.when(pl.col("nx_check")).then(pl.lit("nx")),
+        pl.when(pl.col("induced_qmin_check")).then(pl.lit("induced")),
+        pl.lit("qmin"),
+    )
+    lf = lf.with_columns(kind.alias("kind")).drop(
+        "_is_none", "_is_nxdomain", "_k_strict", "_k_nx_none")
 
     # normalised pattern key (only rows that need pattern analysis)
     dotted_or_piped = resp.str.contains(".", literal=True) | resp.str.contains("|", literal=True)
@@ -274,14 +306,12 @@ def annotate_rows(dir_path: Path, md: Metadata, pattern_matching: bool) -> pl.La
     uniques = (
         lf.filter(pl.col("pat_key").is_not_null())
         .select("pat_key").unique()
-        .collect(engine="streaming")["pat_key"].to_list()
+        .collect(engine="streaming", **NO_CSE)["pat_key"].to_list()
     )
     cols: dict[str, list] = {k: [] for k in
                              ("pat_key", "qmin_ok", "qmin_pattern", "max_min", "pattern_match")}
     for p in uniques:
         qmin, pat, mx, mn = analyze_pattern(p, md.base_label_count)
-        if pat == "fail":
-            continue
         if pattern_matching:
             match = KNOWN_RESOLVER_PATTERN.get(pat, ["none"])
         else:
@@ -331,15 +361,15 @@ def resolver_pipeline(rows: pl.LazyFrame, geo: GeoEnricher) -> pl.LazyFrame:
         .agg(
             pl.len().cast(pl.Int64).alias("count"),
             pl.col("resolver_type").first(),
-            pl.col("filename").first(),
+            pl.col("file_name").first(),
             pl.col("requesting_ip").filter(pl.col("requesting_ip") != "NONE")
               .unique(maintain_order=True).alias("requesting_ips"),
             ((k == "qmin") & pl.col("qmin_ok")).any().alias("qmin_t"),
             ((k == "qmin") & ~pl.col("qmin_ok")).any().alias("qmin_f"),
             ((k == "induced") & induced_pipe).any().alias("ind_t"),
             ((k == "induced") & ~induced_pipe).any().alias("ind_f"),
-            ((k == "nx") & (pl.col("nxOptimization") == TRUE)).any().alias("nx_t"),
-            ((k == "nx") & (pl.col("nxOptimization") == FALSE)).any().alias("nx_f"),
+            ((k == "nx") & (pl.col("nx_optimization") == TRUE)).any().alias("nx_t"),
+            ((k == "nx") & (pl.col("nx_optimization") == FALSE)).any().alias("nx_f"),
             (k == "strict").any().alias("mode_strict"),
             ((k == "mode") & pipe).any().alias("mode_relaxed"),
         )
@@ -349,7 +379,7 @@ def resolver_pipeline(rows: pl.LazyFrame, geo: GeoEnricher) -> pl.LazyFrame:
     lvl2 = lvl1.group_by("protocol", "queried_ip").agg(
         pl.col("count").sum(),
         pl.col("resolver_type").first(),
-        pl.col("filename").first(),
+        pl.col("file_name").first(),
         pl.col("requesting_ips").explode().drop_nulls().unique(maintain_order=True),
         *[pl.col(c).any() for c in FLAG_COLS],
         pl.struct(key=pl.col("err_key"), value=pl.col("count"))
@@ -375,10 +405,10 @@ def resolver_pipeline(rows: pl.LazyFrame, geo: GeoEnricher) -> pl.LazyFrame:
         _tribool("qmin_t", "qmin_f").alias("qmin_enabled"),
         _tribool("ind_t", "ind_f").alias("induction_qmin"),
         qmin_mode.alias("qmin_mode"),
-        _tribool("nx_t", "nx_f").alias("nxOptimization"),
+        _tribool("nx_t", "nx_f").alias("nx_optimization"),
         "errors",
         "count",
-        pl.col("filename").alias("filename"),
+        pl.col("file_name").alias("filename"),
     )
 
 
@@ -416,23 +446,22 @@ def find_input_dirs(base: Path, require_metadata: bool) -> list[Path]:
         dirnames.sort()
         if "result.parquet" not in files:
             continue
-        if require_metadata and not (Path(Path(root).parent) / "metadata.json").is_file():
+        if require_metadata and "metadata.json" not in files:
             continue
         out.append(Path(root))
     return out
 
 
 def process_dirs(dirs: list[Path], out_dir: Path, geo: GeoEnricher,
-                 pattern_matching: bool, metadata_path: str,
-                 write_scan_metadata: bool = False) -> None:
+                 pattern_matching: bool, metadata_path: str) -> None:
     if not dirs:
         log.warning("No valid input directories found (skipping)")
         return
 
-    frames, first_md = [], None
-    md_copies: list[tuple[Path, Path]] = []
+    frames: list[pl.LazyFrame] = []
+    md_copies: list[tuple[Path, Path]] = []  # (input dir, metadata file)
     for d in dirs:
-        md_file = Path(metadata_path) if metadata_path else (Path(Path(d).parent) / "metadata.json")
+        md_file = Path(metadata_path) if metadata_path else d / "metadata.json"
         if not md_file.exists():
             log.warning('metadata.json does not exist: "%s" (skipping %s)', md_file, d)
             continue
@@ -446,15 +475,17 @@ def process_dirs(dirs: list[Path], out_dir: Path, geo: GeoEnricher,
     rows = pl.concat(frames)  # lazy, nothing is read yet
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # copy the metadata file of every input dir into the output dir; when several
+    # dirs are combined into one output dir the file name gets the dir name appended
     for d, md_file in md_copies:
         name = "scan_metadata.json" if len(md_copies) == 1 else f"scan_metadata_{d.name}.json"
         shutil.copyfile(md_file, out_dir / name)
 
     # two streaming passes over the (column-pruned) input
     resolver_pipeline(rows, geo).sink_parquet(
-        out_dir / "analysed_resolver.parquet", compression="zstd")
+        out_dir / "analysed_resolver.parquet", compression="zstd", **NO_CSE)
     pair_pipeline(rows, geo).sink_parquet(
-        out_dir / "pattern.parquet", compression="zstd")
+        out_dir / "pattern.parquet", compression="zstd", **NO_CSE)
 
 
 def start_post_processing(input_path: str, recursive: bool = False, outpath: str = "",
@@ -463,7 +494,7 @@ def start_post_processing(input_path: str, recursive: bool = False, outpath: str
                           asn_db: str = "data/external/GeoLite2-ASN.mmdb",
                           country_db: str = "data/external/GeoLite2-Country.mmdb") -> None:
     """Main function of this module (port of StartPostProcessing)."""
-    out_base = Path(outpath) if outpath else Path("src/data/processed/qmin")
+    out_base = Path(outpath) if outpath else Path("./data/processed/qmin")
     run_dir = out_base / datetime.now().strftime("%Y-%m-%d_%H-%M")
     inp = Path(input_path)
 
@@ -471,8 +502,8 @@ def start_post_processing(input_path: str, recursive: bool = False, outpath: str
     try:
         if recursive and not combine:
             # every valid directory is processed on its own
-            for idx, d in enumerate(find_input_dirs(inp, require_metadata=not metadata_path)):
-                process_dirs([d], run_dir / (str(idx) + "_" + d.name), geo, pattern_matching, metadata_path) 
+            for d in find_input_dirs(inp, require_metadata=not metadata_path):
+                process_dirs([d], run_dir / d.name, geo, pattern_matching, metadata_path)
         elif combine:
             # all valid directories end up in one result
             dirs = find_input_dirs(inp, require_metadata=not metadata_path)
@@ -481,8 +512,7 @@ def start_post_processing(input_path: str, recursive: bool = False, outpath: str
             if not (inp / "result.parquet").exists():
                 log.warning('result.parquet does not exist in "%s" (skipping)', inp)
                 return
-            process_dirs([inp], run_dir, geo, pattern_matching, metadata_path,
-                         write_scan_metadata=True)
+            process_dirs([inp], run_dir, geo, pattern_matching, metadata_path)
     finally:
         geo.close()
 
@@ -495,8 +525,8 @@ def main() -> None:
     ap.add_argument("--out", default="")
     ap.add_argument("--pattern-matching", action="store_true")
     ap.add_argument("--metadata", default="")
-    ap.add_argument("--asn-db", default="src/data/external/GeoLite2-ASN.mmdb")
-    ap.add_argument("--country-db", default="src/data/external/GeoLite2-Country.mmdb")
+    ap.add_argument("--asn-db", default="data/external/GeoLite2-ASN.mmdb")
+    ap.add_argument("--country-db", default="data/external/GeoLite2-Country.mmdb")
     a = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)

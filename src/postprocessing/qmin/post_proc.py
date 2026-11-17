@@ -446,7 +446,7 @@ def find_input_dirs(base: Path, require_metadata: bool) -> list[Path]:
         dirnames.sort()
         if "result.parquet" not in files:
             continue
-        if require_metadata and "metadata.json" not in files:
+        if require_metadata and not os.path.exists(os.path.dirname(root) + "/metadata.json"):
             continue
         out.append(Path(root))
     return out
@@ -461,7 +461,7 @@ def process_dirs(dirs: list[Path], out_dir: Path, geo: GeoEnricher,
     frames: list[pl.LazyFrame] = []
     md_copies: list[tuple[Path, Path]] = []  # (input dir, metadata file)
     for d in dirs:
-        md_file = Path(metadata_path) if metadata_path else d / "metadata.json"
+        md_file = Path(metadata_path) if metadata_path else Path(os.path.dirname(d) + "/metadata.json")
         if not md_file.exists():
             log.warning('metadata.json does not exist: "%s" (skipping %s)', md_file, d)
             continue

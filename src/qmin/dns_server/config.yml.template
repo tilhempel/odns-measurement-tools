@@ -1,5 +1,6 @@
 BaseURL: <base Domain>
 ListenIp: 0.0.0.0
+ListenIpv6: ::1
 Port: 53
 Protocol: udp
 IPAddr: <Public IP>

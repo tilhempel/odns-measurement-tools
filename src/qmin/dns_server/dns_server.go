@@ -47,6 +47,7 @@ type ResourceRecord struct {
 type QminDnsServer struct {
 	baseURL          string
 	addr             string
+	addrv6           string
 	port             int
 	timeout          int
 	sleepCycle       int
@@ -327,6 +328,7 @@ func (s *QminDnsServer) responder(ctx context.Context, w dns.ResponseWriter, r *
 func (s *QminDnsServer) Start_server() {
 
 	s.addr = Cfg.ListenIp
+	s.addrv6 = Cfg.ListenIpv6
 	s.port = Cfg.Port
 	s.baseURL = Cfg.BaseURL
 	s.ip = Cfg.IPAddr
@@ -343,19 +345,45 @@ func (s *QminDnsServer) Start_server() {
 	}
 	dns.HandleFunc(".", s.responder)
 	go s.cleanProbes()
-	udpServer := &dns.Server{Addr: s.addr + ":" + strconv.Itoa(s.port), Net: "udp"}
-	tcpServer := &dns.Server{Addr: s.addr + ":" + strconv.Itoa(s.port), Net: "tcp"}
-	go func() {
-		fmt.Println("DNS server listining on:", s.addr, ":", s.port, ";Protocol: udp")
-		if err := udpServer.ListenAndServe(); err != nil {
-			log.Fatalf("udp server failed: %v", err)
-		}
-	}()
-	go func() {
-		fmt.Println("DNS server listining on:", s.addr, ":", s.port, ";Protocol: tcp")
-		if err := tcpServer.ListenAndServe(); err != nil {
-			log.Fatalf("tcp server failed: %v", err)
-		}
-	}()
+
+	if s.addr != "" {
+		udpServer := &dns.Server{Addr: s.addr + ":" + strconv.Itoa(s.port), Net: "udp"}
+		tcpServer := &dns.Server{Addr: s.addr + ":" + strconv.Itoa(s.port), Net: "tcp"}
+
+		go func() {
+			fmt.Println("DNS server listining on:", s.addr, ":", s.port, ";Protocol: udp")
+			if err := udpServer.ListenAndServe(); err != nil {
+				log.Fatalf("udp server failed: %v", err)
+			}
+		}()
+		go func() {
+			fmt.Println("DNS server listining on:", s.addr, ":", s.port, ";Protocol: tcp")
+			if err := tcpServer.ListenAndServe(); err != nil {
+				log.Fatalf("tcp server failed: %v", err)
+			}
+		}()
+	} else {
+		fmt.Println("Not IPv4 address configured: not listining")
+	}
+
+	if s.addrv6 != "" {
+		udpServerv6 := &dns.Server{Addr: "[" + s.addrv6 + "]:" + strconv.Itoa(s.port), Net: "udp"}
+		tcpServerv6 := &dns.Server{Addr: "[" + s.addrv6 + "]:" + strconv.Itoa(s.port), Net: "tcp"}
+
+		go func() {
+			fmt.Println("DNS server listining on:", s.addrv6, ":", s.port, ";Protocol: udp")
+			if err := udpServerv6.ListenAndServe(); err != nil {
+				log.Fatalf("udp server failed: %v", err)
+			}
+		}()
+		go func() {
+			fmt.Println("DNS server listining on:", s.addrv6, ":", s.port, ";Protocol: tcp")
+			if err := tcpServerv6.ListenAndServe(); err != nil {
+				log.Fatalf("tcp server failed: %v", err)
+			}
+		}()
+	} else {
+		fmt.Println("Not IPv6 address configured: not listining")
+	}
 	select {}
 }

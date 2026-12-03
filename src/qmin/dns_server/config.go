@@ -10,6 +10,8 @@ type Cfg_db struct {
 	// Ip on which to this server listens
 	// 0.0.0.0 can work but nor always
 	ListenIp string `yaml:"ListenIp"`
+	// ipv6 address on which the dns will listen
+	ListenIpv6 string `yaml:"ListenIpv6"`
 	// Port on which to listen
 	// DNS is 53
 	Port int `yaml:"Port"`
